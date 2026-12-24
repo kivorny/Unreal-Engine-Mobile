@@ -25,3 +25,9 @@ gradle :app:assembleDebug -PskipNative
 
 - Package: `com.kivorny.unrealenginemobile`
 - minSdk 26, targetSdk 34, ABI `arm64-v8a`
+
+O icone do app usa a logo oficial da Unreal Engine (Epic Games), na
+geometria exata do SVG oficial de branding
+(https://www.unrealengine.com/en-US/branding), em branco sobre fundo preto,
+centrada no icone adaptativo. Unreal Engine e sua logo sao marcas da Epic
+Games.
