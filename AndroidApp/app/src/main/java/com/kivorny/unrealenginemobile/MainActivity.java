@@ -15,9 +15,10 @@ import javax.microedition.khronos.opengles.GL10;
  * Igual a Sharp Engine, a interface inteira e desenhada em C++
  * (app/src/main/cpp/main.cpp), adaptando para mobile a interface que ja
  * existe no editor desktop da Epic: Project Browser, tela de loading e
- * editor (menu, toolbar, viewport, Outliner, Details, Content Drawer).
- * Este Java so cria a superficie OpenGL ES 2.0 em tela cheia landscape e
- * repassa toque e botao voltar para o nativo.
+ * editor simples (viewport, Outliner, Details). A logo oficial exata e
+ * preenchida no C++ via stencil even-odd, por isso a superficie pede
+ * stencil de 8 bits. Este Java so cria a superficie OpenGL ES 2.0 em
+ * tela cheia landscape e repassa toque e botao voltar para o nativo.
  */
 public class MainActivity extends Activity {
 
@@ -45,6 +46,8 @@ public class MainActivity extends Activity {
 
         glView = new GLSurfaceView(this);
         glView.setEGLContextClientVersion(2);
+        // RGBA 8/8/8/8, depth 16, stencil 8 (logo oficial via stencil)
+        glView.setEGLConfigChooser(8, 8, 8, 8, 16, 8);
         glView.setRenderer(new GLSurfaceView.Renderer() {
             @Override
             public void onSurfaceCreated(GL10 gl, EGLConfig config) {

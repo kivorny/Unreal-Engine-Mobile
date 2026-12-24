@@ -1,752 +1,728 @@
-// Unreal Engine Mobile - interface em C++ (OpenGL ES 2.0).
+// Unreal Engine Mobile - main da interface, refeito do zero.
 //
-// Versao simples da adaptacao do editor desktop da Epic para mobile:
-// Project Browser (escolher template e criar) -> Loading -> Editor
-// (viewport, Outliner, Details). Igual a Sharp Engine, a UI inteira e
-// desenhada em C++; o Java e so a casca (superficie OpenGL + toque).
-// Os modulos do motor (Engine/Source) serao ligados por baixo desta
-// interface; por enquanto Play/Save/Content mostram status honesto.
+// UI toda em C++ (OpenGL ES 2.0), igual a Sharp Engine; o Java e so a
+// casca (superficie OpenGL, toque e botao voltar). Fluxo simples
+// adaptado do editor desktop da Epic:
+//   Project Browser -> Loading -> Editor
+//
+// A logo e a OFICIAL exata: os paths do SVG de branding da Epic estao
+// embutidos em logo_oficial.h e sao preenchidos aqui via stencil
+// even-odd. Nenhuma aproximacao desenhada da marca existe neste arquivo.
+//
+// Os modulos do motor (Engine/Source) ainda serao ligados por baixo
+// desta interface; Play/Save/Content mostram status honesto.
+
 #include <jni.h>
 #include <android/log.h>
 #include <GLES2/gl2.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <string>
 #include <vector>
 
 #include "font.h"
+#include "logo_oficial.h"
 
-#define LOG_TAG "UnrealEngineMobile"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "UnrealEngineMobile", __VA_ARGS__)
 
-// ------------------------------------------------------------------ cores
-struct Color { float r, g, b, a; };
-static Color Hex(uint32_t rgb, float a = 1.0f) {
-    return Color{((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f,
-                 (rgb & 0xFF) / 255.0f, a};
-}
-static const Color kBg     = Hex(0x161616);
-static const Color kPanel  = Hex(0x222222);
-static const Color kCard   = Hex(0x262626);
-static const Color kCardOn = Hex(0x2E3A47);
-static const Color kBorder = Hex(0x3A3A3A);
-static const Color kText   = Hex(0xEDEDED);
-static const Color kDim    = Hex(0x9E9E9E);
-static const Color kBlue   = Hex(0x0070E0);  // azul Epic
-static const Color kGreen  = Hex(0x35A852);
-static const Color kOrange = Hex(0xE08A00);
-static const Color kWhite  = Hex(0xFFFFFF);
-static const Color kShadow = Hex(0x000000, 0.35f);
-
-// ------------------------------------------------------------------ estado
+// ================================================================ estado
 enum class Screen { ProjectBrowser, Loading, Editor };
 
-static Screen gScreen = Screen::ProjectBrowser;
-static int gSurfaceW = 1280, gSurfaceH = 720;
-static float gW = 1280.0f;          // largura no espaco de desenho
-static const float kH = 720.0f;     // altura fixa do espaco de desenho
+static Screen g_screen = Screen::ProjectBrowser;
+static int g_width = 1280, g_height = 720;
+static float g_scale = 1.0f;     // altura real / 720
+static float g_viewW = 1280.0f;  // largura em unidades de desenho
 
-static int gTemplate = 0;           // 0 Blank, 1 Third, 2 First, 3 TopDown
-static bool gBlueprint = true;
+static int g_template = 0;       // 0 Blank 1 Third 2 First 3 Top Down
+static bool g_blueprint = true;
 static const char* kProjectName = "MeuProjeto";
-static double gLoadingStart = 0.0;
+static double g_loadingStart = 0.0;
+static int g_selectedActor = 5;  // Cube
+static float g_camYaw = 0.65f, g_camPitch = 0.48f;
+static bool g_draggingViewport = false;
+static float g_lastTouchX = 0, g_lastTouchY = 0;
+static std::string g_status;
 
-static int gSelectedActor = 5;      // Cube
-static float gYaw = 0.7f, gPitch = 0.38f;
-static std::string gStatus;
+static const char* kTemplates[4] = {"Blank", "Third Person", "First Person", "Top Down"};
+static const char* kTemplateDesc[4] = {"Projeto vazio", "Camera atras dele",
+                                       "Primeira pessoa (FPS)", "Camera de cima"};
+static const char* kActors[6] = {"World", "Floor", "PlayerStart",
+                                 "DirectionalLight", "SkyAtmosphere", "Cube"};
+static const char* kActorClass[6] = {"World", "StaticMeshActor", "PlayerStart",
+                                     "DirectionalLight", "SkyAtmosphere",
+                                     "StaticMeshActor"};
 
 static double NowSeconds() {
-    timespec ts;
+    struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-// ------------------------------------------------------- batch de desenho
-struct Vertex { float x, y, u, v, r, g, b, a; };
-static std::vector<Vertex> gColorVerts;
-static std::vector<Vertex> gTextVerts;
+// ================================================================ desenho
+struct Vertex { float x, y, r, g, b, a, u, v, tex; };
+static std::vector<Vertex> g_batch;
+static GLuint g_program = 0, g_fontTex = 0;
+static GLint g_locPos = -1, g_locColor = -1, g_locUv = -1;
+static GLint g_locViewport = -1, g_locSampler = -1;
+static std::vector<LogoSubpath> g_logo;  // logo oficial ja achatada
 
-static void PushTri(std::vector<Vertex>& out, float x1, float y1, float x2,
-                    float y2, float x3, float y3, Color c,
-                    float u1 = 0, float v1 = 0, float u2 = 0, float v2 = 0,
-                    float u3 = 0, float v3 = 0) {
-    out.push_back(Vertex{x1, y1, u1, v1, c.r, c.g, c.b, c.a});
-    out.push_back(Vertex{x2, y2, u2, v2, c.r, c.g, c.b, c.a});
-    out.push_back(Vertex{x3, y3, u3, v3, c.r, c.g, c.b, c.a});
+struct Color { float r, g, b, a; };
+static Color Hex(int rgb, float a = 1.0f) {
+    return {((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f,
+            (rgb & 255) / 255.0f, a};
+}
+static const Color kBg      = Hex(0x161616);
+static const Color kPanel   = Hex(0x232323);
+static const Color kPanel2  = Hex(0x2C2C2C);
+static const Color kBorder  = Hex(0x383838);
+static const Color kText    = Hex(0xF0F0F0);
+static const Color kDim     = Hex(0xA8A8A8);
+static const Color kBlue    = Hex(0x0070E0);  // azul Epic
+static const Color kBlueSel = Hex(0x0B3D66);
+static const Color kGreen   = Hex(0x2FA84F);
+static const Color kOrange  = Hex(0xE8871E);
+
+static void Tri(float x1, float y1, float x2, float y2, float x3, float y3, Color c) {
+    g_batch.push_back({x1, y1, c.r, c.g, c.b, c.a, 0, 0, 0});
+    g_batch.push_back({x2, y2, c.r, c.g, c.b, c.a, 0, 0, 0});
+    g_batch.push_back({x3, y3, c.r, c.g, c.b, c.a, 0, 0, 0});
 }
 static void Quad(float x1, float y1, float x2, float y2,
                  float x3, float y3, float x4, float y4, Color c) {
-    PushTri(gColorVerts, x1, y1, x2, y2, x3, y3, c);
-    PushTri(gColorVerts, x1, y1, x3, y3, x4, y4, c);
+    Tri(x1, y1, x2, y2, x3, y3, c);
+    Tri(x1, y1, x3, y3, x4, y4, c);
 }
 static void Rect(float x, float y, float w, float h, Color c) {
     Quad(x, y, x + w, y, x + w, y + h, x, y + h, c);
 }
 static void RectGrad(float x, float y, float w, float h, Color top, Color bottom) {
     auto v = [&](float px, float py, Color c) {
-        gColorVerts.push_back(Vertex{px, py, 0, 0, c.r, c.g, c.b, c.a});
+        g_batch.push_back({px, py, c.r, c.g, c.b, c.a, 0, 0, 0});
     };
-    v(x, y, top); v(x + w, y, top); v(x, y + h, bottom);
-    v(x + w, y, top); v(x + w, y + h, bottom); v(x, y + h, bottom);
+    v(x, y, top); v(x + w, y, top); v(x + w, y + h, bottom);
+    v(x, y, top); v(x + w, y + h, bottom); v(x, y + h, bottom);
 }
-static void Line(float x1, float y1, float x2, float y2, float t, Color c) {
-    float dx = x2 - x1, dy = y2 - y1;
-    float len = std::sqrt(dx * dx + dy * dy);
-    if (len < 0.001f) return;
-    float nx = -dy / len * t * 0.5f, ny = dx / len * t * 0.5f;
-    Quad(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c);
-}
-static void Circle(float cx, float cy, float r, Color c) {
-    const int kSeg = 40;
-    for (int i = 0; i < kSeg; i++) {
-        float a1 = i * 6.2831853f / kSeg, a2 = (i + 1) * 6.2831853f / kSeg;
-        PushTri(gColorVerts, cx, cy, cx + std::cos(a1) * r, cy + std::sin(a1) * r,
-                cx + std::cos(a2) * r, cy + std::sin(a2) * r, c);
-    }
-}
-static void Ring(float cx, float cy, float r, float t, Color c) {
-    const int kSeg = 48;
-    for (int i = 0; i < kSeg; i++) {
-        float a1 = i * 6.2831853f / kSeg, a2 = (i + 1) * 6.2831853f / kSeg;
-        Line(cx + std::cos(a1) * r, cy + std::sin(a1) * r,
-             cx + std::cos(a2) * r, cy + std::sin(a2) * r, t, c);
-    }
-}
-// Retangulo de cantos arredondados (preenchido).
 static void RoundedRect(float x, float y, float w, float h, float r, Color c) {
     r = std::min(r, std::min(w, h) * 0.5f);
     Rect(x + r, y, w - 2 * r, h, c);
     Rect(x, y + r, r, h - 2 * r, c);
     Rect(x + w - r, y + r, r, h - 2 * r, c);
-    Circle(x + r, y + r, r, c);
-    Circle(x + w - r, y + r, r, c);
-    Circle(x + r, y + h - r, r, c);
-    Circle(x + w - r, y + h - r, r, c);
-}
-// Contorno arredondado: linhas retas + arcos nos cantos.
-static void RoundedOutline(float x, float y, float w, float h, float r,
-                           float t, Color c) {
-    r = std::min(r, std::min(w, h) * 0.5f);
-    Line(x + r, y, x + w - r, y, t, c);
-    Line(x + r, y + h, x + w - r, y + h, t, c);
-    Line(x, y + r, x, y + h - r, t, c);
-    Line(x + w, y + r, x + w, y + h - r, t, c);
-    const float corners[4][3] = {  // cx, cy, angulo inicial
-        {x + w - r, y + r, -1.5708f}, {x + w - r, y + h - r, 0.0f},
-        {x + r, y + h - r, 1.5708f}, {x + r, y + r, 3.1416f}};
-    const int kSeg = 10;
-    for (auto& cn : corners)
-        for (int i = 0; i < kSeg; i++) {
-            float a1 = cn[2] + 1.5708f * i / kSeg;
-            float a2 = cn[2] + 1.5708f * (i + 1) / kSeg;
-            Line(cn[0] + std::cos(a1) * r, cn[1] + std::sin(a1) * r,
-                 cn[0] + std::cos(a2) * r, cn[1] + std::sin(a2) * r, t, c);
+    const float corners[4][3] = {{x + r, y + r, 3.14159f},
+                                 {x + w - r, y + r, 4.71239f},
+                                 {x + w - r, y + h - r, 0.0f},
+                                 {x + r, y + h - r, 1.57080f}};
+    for (auto& cn : corners) {
+        for (int i = 0; i < 8; i++) {
+            float a1 = cn[2] + i * 1.57080f / 8;
+            float a2 = cn[2] + (i + 1) * 1.57080f / 8;
+            Tri(cn[0], cn[1],
+                cn[0] + std::cos(a1) * r, cn[1] + std::sin(a1) * r,
+                cn[0] + std::cos(a2) * r, cn[1] + std::sin(a2) * r, c);
         }
+    }
 }
 static void Shadow(float x, float y, float w, float h, float r) {
-    RoundedRect(x, y + 6, w, h, r, kShadow);
+    RoundedRect(x, y + 5, w, h, r, Hex(0x000000, 0.35f));
 }
-
-// Logo desenhada: circulo com o U dentro (o icone usa a geometria oficial).
-static void DrawLogo(float cx, float cy, float r, Color c) {
-    Ring(cx, cy, r, std::max(2.0f, r * 0.07f), c);
-    float t = r * 0.30f;
-    float x1 = cx - r * 0.42f, x2 = cx + r * 0.42f;
-    float yTop = cy - r * 0.52f, yBot = cy + r * 0.34f;
-    Line(x1, yTop, x1, yBot, t, c);
-    Line(x2, yTop, x2, yBot, t, c);
-    const int kSeg = 20;
-    for (int i = 0; i < kSeg; i++) {
-        float a1 = 3.14159265f * i / kSeg, a2 = 3.14159265f * (i + 1) / kSeg;
-        Line(cx - std::cos(a1) * r * 0.42f, yBot + std::sin(a1) * r * 0.30f,
-             cx - std::cos(a2) * r * 0.42f, yBot + std::sin(a2) * r * 0.30f, t, c);
+static void Line(float x1, float y1, float x2, float y2, Color c, float t = 1.5f) {
+    float dx = x2 - x1, dy = y2 - y1;
+    float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.01f) return;
+    float nx = -dy / len * t * 0.5f, ny = dx / len * t * 0.5f;
+    Quad(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c);
+}
+static void Circle(float cx, float cy, float r, Color c, bool filled = true) {
+    const int seg = 40;
+    for (int i = 0; i < seg; i++) {
+        float a1 = i * 6.28319f / seg, a2 = (i + 1) * 6.28319f / seg;
+        float x1 = cx + std::cos(a1) * r, y1 = cy + std::sin(a1) * r;
+        float x2 = cx + std::cos(a2) * r, y2 = cy + std::sin(a2) * r;
+        if (filled) Tri(cx, cy, x1, y1, x2, y2, c);
+        else Line(x1, y1, x2, y2, c, 2.5f);
     }
-    Line(x1, yTop, x1 - r * 0.20f, yTop - r * 0.16f, t * 0.8f, c);
-    Line(x2, yTop, x2 + r * 0.20f, yTop - r * 0.16f, t * 0.8f, c);
 }
 
-// ------------------------------------------------------------------- texto
-static const int kAtlasCols = 16;
-static const int kGlyphCount = 191;
-static const int kAtlasRows = (kGlyphCount + kAtlasCols - 1) / kAtlasCols;
-
-static int DecodeUtf8(const char*& p) {
-    unsigned char c = (unsigned char)*p++;
-    if (c < 0x80) return c;
-    if ((c & 0xE0) == 0xC0 && (*p & 0xC0) == 0x80)
-        return ((c & 0x1F) << 6) | (*p++ & 0x3F);
-    if ((c & 0xF0) == 0xE0 && (*p & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
-        int cp = ((c & 0x0F) << 12) | ((*p & 0x3F) << 6) | (p[1] & 0x3F);
-        p += 2;
-        return cp;
-    }
-    return '?';
-}
-static float TextWidth(const char* s, float size) {
-    float scale = size / kFontCellH, w = 0;
-    const char* p = s;
-    while (*p) w += kFontAdv[FontGlyphIndex(DecodeUtf8(p))] * scale;
+// ---------------------------------------------------------------- texto
+static float TextWidth(const std::string& s, float size) {
+    float w = 0;
+    for (unsigned char ch : s) w += kFontAdv[FontGlyphIndex(ch)] * size / kFontCellH;
     return w;
 }
-static void Text(float x, float y, float size, Color c, const char* s) {
-    float scale = size / kFontCellH;
-    float gw = kFontCellW * scale, gh = kFontCellH * scale;
-    float texW = kAtlasCols * kFontCellW, texH = kAtlasRows * kFontCellH;
-    float cx = x;
-    const char* p = s;
-    while (*p) {
-        int idx = FontGlyphIndex(DecodeUtf8(p));
-        float u0 = (idx % kAtlasCols) * kFontCellW / texW;
-        float v0 = (idx / kAtlasCols) * kFontCellH / texH;
-        float u1 = u0 + kFontCellW / texW, v1 = v0 + kFontCellH / texH;
-        PushTri(gTextVerts, cx, y, cx + gw, y, cx, y + gh, c, u0, v0, u1, v0, u0, v1);
-        PushTri(gTextVerts, cx + gw, y, cx + gw, y + gh, cx, y + gh, c,
-                u1, v0, u1, v1, u0, v1);
+static void Text(float x, float y, const std::string& s, float size, Color c) {
+    const int cols = 16;
+    const float atlasW = cols * kFontCellW, atlasH = 12 * kFontCellH;
+    float scale = size / kFontCellH, cx = x;
+    for (unsigned char ch : s) {
+        int idx = FontGlyphIndex(ch);
+        float gx = (idx % cols) * kFontCellW, gy = (idx / cols) * kFontCellH;
+        float w = kFontCellW * scale, h = kFontCellH * scale;
+        float u1 = gx / atlasW, v1 = gy / atlasH;
+        float u2 = (gx + kFontCellW) / atlasW, v2 = (gy + kFontCellH) / atlasH;
+        auto v = [&](float px, float py, float u, float vv) {
+            g_batch.push_back({px, py, c.r, c.g, c.b, c.a, u, vv, 1});
+        };
+        v(cx, y, u1, v1); v(cx + w, y, u2, v1); v(cx + w, y + h, u2, v2);
+        v(cx, y, u1, v1); v(cx + w, y + h, u2, v2); v(cx, y + h, u1, v2);
         cx += kFontAdv[idx] * scale;
     }
 }
-static void TextCenter(float cx, float y, float size, Color c, const char* s) {
-    Text(cx - TextWidth(s, size) * 0.5f, y, size, c, s);
+static void TextCenter(float cx, float y, const std::string& s, float size, Color c) {
+    Text(cx - TextWidth(s, size) / 2, y, s, size, c);
 }
 
-// ------------------------------------------------------------- hit regions
-enum HitId {
-    HIT_NONE = 0, HIT_CARD, HIT_BLUEPRINT, HIT_CPP, HIT_CREATE,
-    HIT_SAVE, HIT_PLAY, HIT_BACK, HIT_OUTLINER, HIT_CONTENT, HIT_VIEWPORT
-};
-struct Hit { float x, y, w, h; int id; int param; };
-static std::vector<Hit> gHits;
-static void AddHit(float x, float y, float w, float h, int id, int param = 0) {
-    gHits.push_back(Hit{x, y, w, h, id, param});
+// ---------------------------------------------------------------- GL base
+static void DrawVertices(const std::vector<Vertex>& verts) {
+    if (verts.empty()) return;
+    glUseProgram(g_program);
+    glUniform2f(g_locViewport, g_viewW, 720.0f);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_fontTex);
+    glUniform1i(g_locSampler, 0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnableVertexAttribArray((GLuint)g_locPos);
+    glEnableVertexAttribArray((GLuint)g_locColor);
+    glEnableVertexAttribArray((GLuint)g_locUv);
+    const GLsizei stride = sizeof(Vertex);
+    glVertexAttribPointer((GLuint)g_locPos, 2, GL_FLOAT, GL_FALSE, stride, &verts[0].x);
+    glVertexAttribPointer((GLuint)g_locColor, 4, GL_FLOAT, GL_FALSE, stride, &verts[0].r);
+    glVertexAttribPointer((GLuint)g_locUv, 3, GL_FLOAT, GL_FALSE, stride, &verts[0].u);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
+    glDisableVertexAttribArray((GLuint)g_locPos);
+    glDisableVertexAttribArray((GLuint)g_locColor);
+    glDisableVertexAttribArray((GLuint)g_locUv);
 }
-// Botao arredondado padrao (alvo de toque grande).
-static void Button(float x, float y, float w, float h, const char* label,
-                   Color bg, int id, float fontSize = 22) {
-    Shadow(x, y, w, h, 14);
-    RoundedRect(x, y, w, h, 14, bg);
-    TextCenter(x + w / 2, y + (h - fontSize) / 2 - 2, fontSize, kWhite, label);
+static void FlushBatch() {
+    DrawVertices(g_batch);
+    g_batch.clear();
+}
+
+// ------------------------------------------------- logo oficial exata
+// Preenche os paths oficiais (logo_oficial.h) com even-odd via stencil:
+// 1) leque de triangulos de cada subpath invertendo o stencil, sem cor;
+// 2) quad de cobertura pintando onde stencil != 0. Furos (anel do
+// circulo, contadores das letras) ficam transparentes pela paridade.
+// Proporcao sempre a do viewBox original: largura = altura * W/H.
+static float LogoWidth(float height) { return height * kLogoViewBoxW / kLogoViewBoxH; }
+
+static void DrawLogoOficial(float x, float y, float height, Color c) {
+    if (g_logo.empty()) g_logo = ParseLogoOficial();
+    FlushBatch();
+    float scale = height / kLogoViewBoxH;
+    float width = LogoWidth(height);
+
+    std::vector<Vertex> fan;
+    for (const auto& sp : g_logo) {
+        if (sp.size() < 3) continue;
+        float x0 = x + sp[0].x * scale, y0 = y + sp[0].y * scale;
+        for (size_t i = 1; i + 1 < sp.size(); i++) {
+            float x1 = x + sp[i].x * scale, y1 = y + sp[i].y * scale;
+            float x2 = x + sp[i + 1].x * scale, y2 = y + sp[i + 1].y * scale;
+            fan.push_back({x0, y0, 1, 1, 1, 1, 0, 0, 0});
+            fan.push_back({x1, y1, 1, 1, 1, 1, 0, 0, 0});
+            fan.push_back({x2, y2, 1, 1, 1, 1, 0, 0, 0});
+        }
+    }
+
+    glClearStencil(0);
+    glStencilMask(0xFF);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    DrawVertices(fan);
+
+    glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    std::vector<Vertex> cover;
+    auto v = [&](float px, float py) {
+        cover.push_back({px, py, c.r, c.g, c.b, c.a, 0, 0, 0});
+    };
+    v(x, y); v(x + width, y); v(x + width, y + height);
+    v(x, y); v(x + width, y + height); v(x, y + height);
+    DrawVertices(cover);
+
+    glDisable(GL_STENCIL_TEST);
+    glStencilMask(0xFF);
+}
+
+// ================================================================ toque
+struct Hit { float x, y, w, h; int id; int arg; };
+static std::vector<Hit> g_hits;
+static void AddHit(float x, float y, float w, float h, int id, int arg = 0) {
+    g_hits.push_back({x, y, w, h, id, arg});
+}
+enum {
+    HIT_TEMPLATE = 1, HIT_BLUEPRINT, HIT_CPP, HIT_CREATE,
+    HIT_ACTOR, HIT_PLAY, HIT_SAVE, HIT_BACK, HIT_VIEWPORT, HIT_CONTENT
+};
+static void OnTap(int id, int arg) {
+    switch (id) {
+        case HIT_TEMPLATE: g_template = arg; break;
+        case HIT_BLUEPRINT: g_blueprint = true; break;
+        case HIT_CPP: g_blueprint = false; break;
+        case HIT_CREATE:
+            g_screen = Screen::Loading;
+            g_loadingStart = NowSeconds();
+            g_status = "Projeto criado (interface adaptada; runtime ainda nao ligado)";
+            break;
+        case HIT_ACTOR: g_selectedActor = arg; break;
+        case HIT_PLAY: g_status = "Play: runtime ainda nao ligado aos modulos"; break;
+        case HIT_SAVE: g_status = "Save: disco ainda nao ligado"; break;
+        case HIT_CONTENT: g_status = "Content: assets ainda nao ligados"; break;
+        case HIT_BACK: g_screen = Screen::ProjectBrowser; break;
+    }
+}
+static void Button(float x, float y, float w, float h, const std::string& label,
+                   Color bg, int id, float fontSize = 21) {
+    Shadow(x, y, w, h, 12);
+    RoundedRect(x, y, w, h, 12, bg);
+    TextCenter(x + w / 2, y + (h - fontSize) / 2 - 2, label, fontSize, kText);
     AddHit(x, y, w, h, id);
 }
 
-// --------------------------------------------------------------------- GL
-static GLuint gProgram = 0, gFontTex = 0;
-static GLint gAttrPos = -1, gAttrUv = -1, gAttrColor = -1;
-static GLint gUniSize = -1, gUniUseTex = -1, gUniTex = -1;
-
-static GLuint CompileShader(GLenum type, const char* src) {
-    GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 1, &src, nullptr);
-    glCompileShader(sh);
-    GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
-        LOGI("Shader erro: %s", log);
-    }
-    return sh;
-}
-
-static void InitGL() {
-    const char* vs =
-        "attribute vec2 aPos; attribute vec2 aUv; attribute vec4 aColor;\n"
-        "uniform vec2 uSize; varying vec2 vUv; varying vec4 vColor;\n"
-        "void main(){ vUv=aUv; vColor=aColor;\n"
-        " gl_Position=vec4(aPos.x/uSize.x*2.0-1.0, 1.0-aPos.y/uSize.y*2.0, 0.0, 1.0); }";
-    const char* fs =
-        "precision mediump float; varying vec2 vUv; varying vec4 vColor;\n"
-        "uniform sampler2D uTex; uniform float uUseTex;\n"
-        "void main(){ vec4 c=vColor;\n"
-        " if(uUseTex>0.5) c.a*=texture2D(uTex,vUv).a;\n"
-        " gl_FragColor=c; }";
-    gProgram = glCreateProgram();
-    glAttachShader(gProgram, CompileShader(GL_VERTEX_SHADER, vs));
-    glAttachShader(gProgram, CompileShader(GL_FRAGMENT_SHADER, fs));
-    glLinkProgram(gProgram);
-    gAttrPos = glGetAttribLocation(gProgram, "aPos");
-    gAttrUv = glGetAttribLocation(gProgram, "aUv");
-    gAttrColor = glGetAttribLocation(gProgram, "aColor");
-    gUniSize = glGetUniformLocation(gProgram, "uSize");
-    gUniUseTex = glGetUniformLocation(gProgram, "uUseTex");
-    gUniTex = glGetUniformLocation(gProgram, "uTex");
-
-    int texW = kAtlasCols * kFontCellW, texH = kAtlasRows * kFontCellH;
-    std::vector<unsigned char> atlas(texW * texH, 0);
-    for (int i = 0; i < kGlyphCount; i++) {
-        int gx = (i % kAtlasCols) * kFontCellW;
-        int gy = (i / kAtlasCols) * kFontCellH;
-        const unsigned char* src = FontData() + i * kFontCellW * kFontCellH;
-        for (int row = 0; row < kFontCellH; row++)
-            std::memcpy(&atlas[(gy + row) * texW + gx],
-                        src + row * kFontCellW, kFontCellW);
-    }
-    glGenTextures(1, &gFontTex);
-    glBindTexture(GL_TEXTURE_2D, gFontTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, texW, texH, 0, GL_ALPHA,
-                 GL_UNSIGNED_BYTE, atlas.data());
-    LOGI("UI C++ simples inicializada");
-}
-
-static void FlushBatch(const std::vector<Vertex>& verts, bool textured) {
-    if (verts.empty()) return;
-    glUniform1f(gUniUseTex, textured ? 1.0f : 0.0f);
-    const char* base = reinterpret_cast<const char*>(verts.data());
-    glVertexAttribPointer(gAttrPos, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), base);
-    glVertexAttribPointer(gAttrUv, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                          base + sizeof(float) * 2);
-    glVertexAttribPointer(gAttrColor, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                          base + sizeof(float) * 4);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
-}
-
-// ---------------------------------------------------------- Project Browser
-struct Template { const char* name; const char* desc; int kind; };
-static const Template kTemplates[] = {
-    {"Blank", "Projeto vazio", 0},
-    {"Third Person", "Camera atras dele", 1},
-    {"First Person", "Primeira pessoa (FPS)", 2},
-    {"Top Down", "Camera de cima", 3},
-};
-
-static void DrawThumb(float x, float y, float w, float h, int kind) {
-    RoundedRect(x, y, w, h, 12, Hex(0x3A5A78));
-    RectGrad(x, y, w, h * 0.66f, Hex(0x33526E), Hex(0x8FA8BC));  // ceu
-    float horizon = y + h * 0.66f;
-    Rect(x, horizon, w, h * 0.34f, Hex(0x4C4C4C));               // chao
-    for (int i = 0; i <= 6; i++) {                               // grade
-        float gx = x + w * i / 6.0f;
-        Line(x + w * 0.5f + (gx - x - w * 0.5f) * 0.22f, horizon,
-             gx, y + h, 1.0f, Hex(0x6A6A6A));
-    }
-    for (int i = 1; i <= 2; i++) {
-        float gy = horizon + h * 0.34f * i / 3.0f;
-        Line(x, gy, x + w, gy, 1.0f, Hex(0x5E5E5E));
-    }
-    float cx = x + w * 0.5f;
-    if (kind == 1) {          // personagem
-        Circle(cx, horizon - h * 0.34f, h * 0.11f, Hex(0xE2E2E2));
-        RoundedRect(cx - h * 0.10f, horizon - h * 0.25f, h * 0.20f, h * 0.28f,
-                    h * 0.08f, Hex(0xBDBDBD));
-    } else if (kind == 2) {   // mira
-        Ring(cx, y + h * 0.40f, h * 0.15f, 2.5f, kWhite);
-        Line(cx - h * 0.24f, y + h * 0.40f, cx - h * 0.06f, y + h * 0.40f, 2.5f, kWhite);
-        Line(cx + h * 0.06f, y + h * 0.40f, cx + h * 0.24f, y + h * 0.40f, 2.5f, kWhite);
-        Circle(cx, y + h * 0.40f, 3.0f, kWhite);
-    } else if (kind == 3) {   // visto de cima
-        Ring(cx, horizon + h * 0.12f, h * 0.24f, 2.5f, Hex(0xBBBBBB));
-        Circle(cx, horizon + h * 0.12f, h * 0.13f, Hex(0xE2E2E2));
-    } else {                  // cubo solido
-        float s = h * 0.20f, cy = horizon - s * 0.55f;
-        Quad(cx - s, cy - s, cx + s, cy - s, cx + s, cy + s, cx - s, cy + s,
-             Hex(0xC9C9C9));                                            // frente
-        Quad(cx - s, cy - s, cx - s * 0.45f, cy - s * 1.5f,
-             cx + s * 1.55f, cy - s * 1.5f, cx + s, cy - s, Hex(0xE6E6E6));  // topo
-        Quad(cx + s, cy - s, cx + s * 1.55f, cy - s * 1.5f,
-             cx + s * 1.55f, cy + s * 0.5f, cx + s, cy + s, Hex(0x9A9A9A));  // lado
-    }
-    RoundedOutline(x, y, w, h, 12, 1.0f, Hex(0x000000, 0.25f));
-}
-
-static void DrawProjectBrowser() {
-    Rect(0, 0, gW, kH, kBg);
-    // Barra superior enxuta.
-    DrawLogo(52, 44, 24, kWhite);
-    Text(92, 28, 30, kText, "Unreal Engine");
-    float pillW = 118;
-    RoundedRect(gW - pillW - 40, 20, pillW, 48, 24, kPanel);
-    RoundedOutline(gW - pillW - 40, 20, pillW, 48, 24, 1, kBorder);
-    TextCenter(gW - pillW / 2 - 40, 32, 21, kDim, "Mobile");
-
-    // Titulo.
-    Text(48, 104, 42, kText, "Novo Projeto");
-    Text(48, 156, 22, kDim, "Escolha um template para comecar");
-
-    // Cards de template.
-    float margin = 48, gap = 20;
-    float cardW = (gW - margin * 2 - gap * 3) / 4.0f;
-    float cardY = 212, cardH = 316;
-    for (int i = 0; i < 4; i++) {
-        float x = margin + i * (cardW + gap);
-        bool on = (i == gTemplate);
-        Shadow(x, cardY, cardW, cardH, 18);
-        RoundedRect(x, cardY, cardW, cardH, 18, on ? kCardOn : kCard);
-        DrawThumb(x + 14, cardY + 14, cardW - 28, 188, kTemplates[i].kind);
-        Text(x + 20, cardY + 220, 27, kText, kTemplates[i].name);
-        Text(x + 20, cardY + 260, 19, kDim, kTemplates[i].desc);
-        if (on) {
-            RoundedOutline(x, cardY, cardW, cardH, 18, 3, kBlue);
-            Circle(x + cardW - 34, cardY + 34, 17, kBlue);
-            Line(x + cardW - 42, cardY + 34, x + cardW - 36, cardY + 41, 3.5f, kWhite);
-            Line(x + cardW - 36, cardY + 41, x + cardW - 25, cardY + 27, 3.5f, kWhite);
-        } else {
-            RoundedOutline(x, cardY, cardW, cardH, 18, 1, kBorder);
-        }
-        AddHit(x, cardY, cardW, cardH, HIT_CARD, i);
-    }
-
-    // Linha final: nome, Blueprint/C++ e Create.
-    float rowY = 588, rowH = 68;
-    Text(48, rowY - 30, 19, kDim, "Nome do projeto");
-    float nameW = 360;
-    RoundedRect(48, rowY, nameW, rowH, 14, kPanel);
-    RoundedOutline(48, rowY, nameW, rowH, 14, 1, kBorder);
-    Text(72, rowY + 20, 25, kText, kProjectName);
-
-    float segX = 48 + nameW + 24, segW = 320;
-    Text(segX, rowY - 30, 19, kDim, "Tipo");
-    RoundedRect(segX, rowY, segW, rowH, 14, kPanel);
-    RoundedOutline(segX, rowY, segW, rowH, 14, 1, kBorder);
-    float half = segW / 2;
-    RoundedRect(segX + (gBlueprint ? 5 : half + 0), rowY + 5, half - 5, rowH - 10,
-                11, kBlue);
-    TextCenter(segX + half / 2, rowY + 21, 23, gBlueprint ? kWhite : kDim, "Blueprint");
-    TextCenter(segX + half + half / 2, rowY + 21, 23, !gBlueprint ? kWhite : kDim, "C++");
-    AddHit(segX, rowY, half, rowH, HIT_BLUEPRINT);
-    AddHit(segX + half, rowY, half, rowH, HIT_CPP);
-
-    float btnX = segX + segW + 24;
-    Button(btnX, rowY, gW - btnX - 48, rowH, "Create", kBlue, HIT_CREATE, 27);
-}
-
-// ----------------------------------------------------------------- Loading
-static void DrawLoading() {
-    Rect(0, 0, gW, kH, Hex(0x101010));
-    DrawLogo(gW / 2, 262, 88, kWhite);
-    TextCenter(gW / 2, 384, 42, kWhite, "UNREAL ENGINE");
-    double t = (NowSeconds() - gLoadingStart) / 1.8;
-    if (t > 1.0) t = 1.0;
-    float bw = 460, bx = (gW - bw) / 2, by = 482;
-    RoundedRect(bx, by, bw, 8, 4, Hex(0x2C2C2C));
-    if (t > 0.01) RoundedRect(bx, by, bw * (float)t, 8, 4, kBlue);
-    TextCenter(gW / 2, by + 26, 20, kDim,
-               t < 0.55 ? "Loading..." : "Compiling shaders...");
-    if (t >= 1.0) {
-        gScreen = Screen::Editor;
-        gStatus = "Projeto criado";
-    }
-}
-
-// ------------------------------------------------------------------ Editor
-struct ActorInfo { const char* name; const char* cls; const char* loc; };
-static const ActorInfo kActors[] = {
-    {"World", "World", "0, 0, 0"},
-    {"Floor", "StaticMeshActor", "0, 0, 0"},
-    {"PlayerStart", "PlayerStart", "0, 0, 100"},
-    {"DirectionalLight", "DirectionalLight", "0, 0, 500"},
-    {"SkyAtmosphere", "SkyAtmosphere", "0, 0, 0"},
-    {"Cube", "StaticMeshActor", "0, 0, 50"},
-};
-static const int kActorCount = 6;
-
-// Camera orbital simples: projecao da grade e do cubo do viewport.
-struct Proj { float x, y, vx, vy, vw, vh, scale; };
-static void Rotate(float wx, float wy, float wz,
-                   float& x1, float& y2, float& z2) {
-    float cy = std::cos(gYaw), sy = std::sin(gYaw);
-    x1 = wx * cy - wz * sy;
-    float z1 = wx * sy + wz * cy;
-    float cp = std::cos(gPitch), sp = std::sin(gPitch);
-    y2 = wy * cp - z1 * sp;
-    z2 = wy * sp + z1 * cp;
-}
-static bool Project(const Proj& p, float wx, float wy, float wz,
-                    float& sx, float& sy, float* depth = nullptr) {
-    float x1, y2, z2;
-    Rotate(wx, wy, wz, x1, y2, z2);
-    float dist = 26.0f + z2;
-    if (depth) *depth = dist;
-    if (dist < 1.0f) return false;
-    float f = p.scale / dist;
-    sx = p.x + x1 * f;
-    sy = p.y - y2 * f;
-    return sx > p.vx - 100 && sx < p.vx + p.vw + 100 &&
-           sy > p.vy - 100 && sy < p.vy + p.vh + 100;
-}
-static bool ClipToViewport(const Proj& p, float& x1, float& y1,
-                           float& x2, float& y2) {
-    float dx = x2 - x1, dy = y2 - y1, t0 = 0.0f, t1 = 1.0f;
-    auto clip = [&](float pp, float q) {
-        if (std::fabs(pp) < 0.0001f) return q >= 0;
-        float r = q / pp;
-        if (pp < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+// ================================================================ telas
+// Recorta segmento ao retangulo do viewport (Liang-Barsky).
+static bool ClipSegment(float& x1, float& y1, float& x2, float& y2,
+                        float vx, float vy, float vw, float vh) {
+    float dx = x2 - x1, dy = y2 - y1, t0 = 0, t1 = 1;
+    auto clip = [&](float p, float q) {
+        if (std::fabs(p) < 0.0001f) return q >= 0;
+        float r = q / p;
+        if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
         else { if (r < t0) return false; if (r < t1) t1 = r; }
         return true;
     };
-    if (!clip(-dx, x1 - p.vx) || !clip(dx, p.vx + p.vw - x1) ||
-        !clip(-dy, y1 - p.vy) || !clip(dy, p.vy + p.vh - y1))
+    if (!clip(-dx, x1 - vx) || !clip(dx, vx + vw - x1) ||
+        !clip(-dy, y1 - vy) || !clip(dy, vy + vh - y1))
         return false;
     float nx1 = x1 + dx * t0, ny1 = y1 + dy * t0;
     x2 = x1 + dx * t1; y2 = y1 + dy * t1;
     x1 = nx1; y1 = ny1;
     return true;
 }
-static void Line3D(const Proj& p, float ax, float ay, float az,
-                   float bx, float by, float bz, float t, Color c) {
-    float x1, y1, x2, y2;
-    if (Project(p, ax, ay, az, x1, y1) && Project(p, bx, by, bz, x2, y2) &&
-        ClipToViewport(p, x1, y1, x2, y2))
-        Line(x1, y1, x2, y2, t, c);
+static void DrawTemplateThumb(int index, float x, float y, float w, float h) {
+    RectGrad(x, y, w, h * 0.62f, Hex(0x41617F), Hex(0x7FA3BC));
+    Rect(x, y + h * 0.62f, w, h * 0.38f, Hex(0x3A3A3A));
+    float horizon = y + h * 0.62f, cx = x + w / 2;
+    for (int i = -4; i <= 4; i++) {
+        float x1 = cx + i * w * 0.045f, y1 = horizon;
+        float x2 = cx + i * w * 0.16f, y2 = y + h;
+        if (ClipSegment(x1, y1, x2, y2, x, y, w, h))
+            Line(x1, y1, x2, y2, Hex(0x5A5A5A), 1.2f);
+    }
+    for (int i = 1; i <= 3; i++) {
+        float gy = horizon + (h * 0.38f) * i / 3.0f;
+        Line(x, gy, x + w, gy, Hex(0x5A5A5A), 1.2f);
+    }
+    float cy = y + h * 0.46f;
+    if (index == 0) {  // Blank: cubo solido
+        float s = h * 0.30f;
+        Quad(cx - s, cy - s * 0.4f, cx, cy - s * 0.85f, cx + s, cy - s * 0.4f,
+             cx, cy + s * 0.05f, Hex(0xE8E8E8));
+        Quad(cx - s, cy - s * 0.4f, cx, cy + s * 0.05f, cx, cy + s * 1.05f,
+             cx - s, cy + s * 0.6f, Hex(0xB8B8B8));
+        Quad(cx, cy + s * 0.05f, cx + s, cy - s * 0.4f, cx + s, cy + s * 0.6f,
+             cx, cy + s * 1.05f, Hex(0x8F8F8F));
+    } else if (index == 1) {  // Third Person: personagem
+        Circle(cx, cy - h * 0.20f, h * 0.13f, Hex(0xE8E8E8));
+        RoundedRect(cx - h * 0.13f, cy - h * 0.05f, h * 0.26f, h * 0.42f,
+                    h * 0.12f, Hex(0xC8C8C8));
+    } else if (index == 2) {  // First Person: mira
+        Circle(cx, cy, h * 0.20f, kText, false);
+        Line(cx - h * 0.30f, cy, cx + h * 0.30f, cy, kText, 2.5f);
+        Line(cx, cy - h * 0.30f, cx, cy + h * 0.30f, kText, 2.5f);
+        Circle(cx, cy, 3, kText);
+    } else {  // Top Down: vista de cima
+        Circle(cx, y + h * 0.62f, h * 0.26f, kText, false);
+        Circle(cx, y + h * 0.62f, h * 0.11f, Hex(0xE8E8E8));
+    }
+}
+
+static void DrawProjectBrowser() {
+    float W = g_viewW;
+    Rect(0, 0, W, 720, kBg);
+
+    // barra superior com a logo oficial exata
+    float logoH = 54;
+    DrawLogoOficial(24, 8, logoH, kText);
+    Text(24 + LogoWidth(logoH) + 16, 20, "Unreal Engine", 28, kText);
+    float pillW = 104;
+    RoundedRect(W - pillW - 24, 14, pillW, 42, 21, kPanel2);
+    TextCenter(W - pillW / 2 - 24, 23, "Mobile", 20, kDim);
+
+    Text(48, 92, "Novo Projeto", 42, kText);
+    Text(48, 142, "Escolha um template para comecar", 21, kDim);
+
+    float margin = 48, gap = 20;
+    float cardW = (W - 2 * margin - 3 * gap) / 4;
+    float cardY = 190, cardH = 300;
+    for (int i = 0; i < 4; i++) {
+        float x = margin + i * (cardW + gap);
+        bool sel = (i == g_template);
+        Shadow(x, cardY, cardW, cardH, 16);
+        RoundedRect(x, cardY, cardW, cardH, 16, sel ? kBlue : kBorder);
+        RoundedRect(x + 3, cardY + 3, cardW - 6, cardH - 6, 14,
+                    sel ? kBlueSel : kPanel);
+        DrawTemplateThumb(i, x + 14, cardY + 14, cardW - 28, 176);
+        if (sel) {
+            Circle(x + cardW - 34, cardY + 34, 15, kBlue);
+            Line(x + cardW - 41, cardY + 34, x + cardW - 36, cardY + 40, kText, 3);
+            Line(x + cardW - 36, cardY + 40, x + cardW - 27, cardY + 28, kText, 3);
+        }
+        Text(x + 18, cardY + 206, kTemplates[i], 25, kText);
+        Text(x + 18, cardY + 242, kTemplateDesc[i], 18, kDim);
+        AddHit(x, cardY, cardW, cardH, HIT_TEMPLATE, i);
+    }
+
+    // linha final: nome, tipo e Create
+    float rowY = 548, rowH = 64;
+    Text(margin, rowY - 30, "Nome do projeto", 18, kDim);
+    RoundedRect(margin, rowY, 340, rowH, 12, kPanel2);
+    Text(margin + 18, rowY + 18, kProjectName, 23, kText);
+
+    float typeX = margin + 364;
+    Text(typeX, rowY - 30, "Tipo", 18, kDim);
+    RoundedRect(typeX, rowY, 320, rowH, 12, kPanel2);
+    if (g_blueprint) RoundedRect(typeX + 4, rowY + 4, 152, rowH - 8, 10, kBlue);
+    else RoundedRect(typeX + 164, rowY + 4, 152, rowH - 8, 10, kBlue);
+    TextCenter(typeX + 80, rowY + 19, "Blueprint", 21, kText);
+    TextCenter(typeX + 240, rowY + 19, "C++", 21, g_blueprint ? kDim : kText);
+    AddHit(typeX, rowY, 160, rowH, HIT_BLUEPRINT);
+    AddHit(typeX + 160, rowY, 160, rowH, HIT_CPP);
+
+    float createX = typeX + 344;
+    Button(createX, rowY, W - margin - createX, rowH, "Create", kBlue,
+           HIT_CREATE, 26);
+}
+
+static void DrawLoading() {
+    float W = g_viewW;
+    Rect(0, 0, W, 720, Hex(0x0A0A0A));
+    float logoH = 400;
+    DrawLogoOficial((W - LogoWidth(logoH)) / 2, 70, logoH, kText);
+    double t = NowSeconds() - g_loadingStart;
+    float p = std::min(1.0f, (float)(t / 1.8));
+    float barW = 520, barX = (W - barW) / 2, barY = 540;
+    RoundedRect(barX, barY, barW, 10, 5, kPanel2);
+    if (p > 0.02f) RoundedRect(barX, barY, barW * p, 10, 5, kBlue);
+    TextCenter(W / 2, barY + 26, p < 0.55f ? "Loading..." : "Compiling shaders...",
+               20, kDim);
+    if (p >= 1.0f) g_screen = Screen::Editor;
+}
+
+// ------------------------------------------------------- viewport 3D
+struct Vec3 { float x, y, z; };
+static Vec3 CameraPos() {
+    float r = 1050;
+    return {std::sin(g_camYaw) * std::cos(g_camPitch) * r,
+            std::sin(g_camPitch) * r,
+            std::cos(g_camYaw) * std::cos(g_camPitch) * r};
+}
+// Retorna profundidade (z da camera); false se atras da camera.
+static bool Project(Vec3 p, float vx, float vy, float vw, float vh,
+                    float& sx, float& sy, float& depth) {
+    Vec3 cam = CameraPos();
+    Vec3 fwd = {-cam.x, -cam.y, -cam.z};
+    float fl = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+    fwd = {fwd.x / fl, fwd.y / fl, fwd.z / fl};
+    // direita = fwd x cimaDoMundo; cima = (-fwd) x direita
+    Vec3 right = {-fwd.z, 0, fwd.x};
+    float rl = std::sqrt(right.x * right.x + right.z * right.z);
+    right = rl < 0.001f ? Vec3{1, 0, 0} : Vec3{right.x / rl, 0, right.z / rl};
+    Vec3 up = {-(fwd.y * right.z - fwd.z * right.y),
+               -(fwd.z * right.x - fwd.x * right.z),
+               -(fwd.x * right.y - fwd.y * right.x)};
+    Vec3 d = {p.x - cam.x, p.y - cam.y, p.z - cam.z};
+    depth = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+    if (depth < 10) return false;
+    float x = d.x * right.x + d.y * right.y + d.z * right.z;
+    float y = d.x * up.x + d.y * up.y + d.z * up.z;
+    float f = vh * 0.95f;
+    sx = vx + vw / 2 + x / depth * f;
+    sy = vy + vh / 2 - y / depth * f;
+    return true;
+}
+static void Line3D(Vec3 a, Vec3 b, float vx, float vy, float vw, float vh,
+                   Color c, float t = 1.5f) {
+    float x1, y1, x2, y2, d;
+    if (!Project(a, vx, vy, vw, vh, x1, y1, d) ||
+        !Project(b, vx, vy, vw, vh, x2, y2, d))
+        return;
+    if (ClipSegment(x1, y1, x2, y2, vx, vy, vw, vh)) Line(x1, y1, x2, y2, c, t);
 }
 
 static void DrawViewport(float vx, float vy, float vw, float vh) {
-    // Ceu em dois degradês e chao.
-    RectGrad(vx, vy, vw, vh * 0.46f, Hex(0x2C4A66), Hex(0x7E9DB5));
-    RectGrad(vx, vy + vh * 0.46f, vw, vh * 0.54f, Hex(0x5A5A5A), Hex(0x3A3A3A));
-    Proj p{vx + vw / 2, vy + vh * 0.66f, vx, vy, vw, vh, vh * 1.75f};
-    // Grade com fade pela distancia do centro.
-    for (int i = -8; i <= 8; i++) {
-        float fade = 1.0f - std::fabs((float)i) / 10.0f;
-        Color c = Hex(0x8A8A8A, 0.25f + 0.55f * fade);
-        Line3D(p, (float)i, 0, -8, (float)i, 0, 8, 1, c);
-        Line3D(p, -8, 0, (float)i, 8, 0, (float)i, 1, c);
-    }
-    Line3D(p, 0, 0.02f, 0, 6, 0.02f, 0, 2.5f, Hex(0xD43A2F));  // eixo X
-    Line3D(p, 0, 0.02f, 0, 0, 0.02f, 6, 2.5f, Hex(0x3FA33F));  // eixo Z
-
-    // Cubo solido com faces sombreadas (ordenadas da mais longe p/ perto).
-    float s = 1.3f;
-    const float v[8][3] = {{-s,0,-s},{s,0,-s},{s,0,s},{-s,0,s},
-                           {-s,2*s,-s},{s,2*s,-s},{s,2*s,s},{-s,2*s,s}};
-    struct Face { int idx[4]; Color color; };
-    bool sel = (gSelectedActor == 5);
-    Face faces[5] = {
-        {{4,5,6,7}, sel ? Hex(0xF2B25C) : Hex(0xE4E4E4)},  // topo
-        {{0,1,5,4}, sel ? Hex(0xC97E1E) : Hex(0xA8A8A8)},
-        {{1,2,6,5}, sel ? Hex(0xE09A33) : Hex(0xC4C4C4)},
-        {{2,3,7,6}, sel ? Hex(0xC97E1E) : Hex(0xA8A8A8)},
-        {{3,0,4,7}, sel ? Hex(0xE09A33) : Hex(0xC4C4C4)},
-    };
-    float depth[5];
-    int order[5] = {0, 1, 2, 3, 4};
-    for (int i = 0; i < 5; i++) {
-        float cx = 0, cy = 0, cz = 0;
-        for (int k = 0; k < 4; k++) {
-            cx += v[faces[i].idx[k]][0] / 4;
-            cy += v[faces[i].idx[k]][1] / 4;
-            cz += v[faces[i].idx[k]][2] / 4;
-        }
-        float sx, sy;
-        Project(p, cx, cy, cz, sx, sy, &depth[i]);
-    }
-    std::sort(order, order + 5,
-              [&](int a, int b) { return depth[a] > depth[b]; });
-    for (int o = 0; o < 5; o++) {
-        Face& f = faces[order[o]];
-        float px[4], py[4];
-        bool ok = true;
-        for (int k = 0; k < 4; k++)
-            ok = Project(p, v[f.idx[k]][0], v[f.idx[k]][1], v[f.idx[k]][2],
-                         px[k], py[k]) && ok;
-        if (ok) Quad(px[0], py[0], px[1], py[1], px[2], py[2], px[3], py[3], f.color);
-    }
-    if (sel) {  // contorno laranja nas arestas
-        const int e[8][2] = {{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
-        for (auto& ed : e)
-            Line3D(p, v[ed[0]][0], v[ed[0]][1], v[ed[0]][2],
-                   v[ed[1]][0], v[ed[1]][1], v[ed[1]][2], 2.0f, kOrange);
-    }
-
-    // Gizmo de eixos pequeno no canto.
-    float gx = vx + vw - 54, gy = vy + 54;
-    Circle(gx, gy, 36, Hex(0x000000, 0.30f));
-    auto axis = [&](float ax, float ay, float az, Color c, const char* label) {
-        float x1, y2, z2;
-        Rotate(ax, ay, az, x1, y2, z2);
-        Line(gx, gy, gx + x1 * 26, gy - y2 * 26, 2.5f, c);
-        Text(gx + x1 * 26 - 6, gy - y2 * 26 - 9, 16, c, label);
-    };
-    axis(1, 0, 0, Hex(0xE05A4F), "X");
-    axis(0, 1, 0, Hex(0x5B9BD5), "Y");
-    axis(0, 0, 1, Hex(0x5CB85C), "Z");
-
-    // Dica discreta.
-    const char* hint = "Arraste para orbitar";
-    float hw = TextWidth(hint, 17) + 32;
-    RoundedRect(vx + vw - hw - 18, vy + vh - 64, hw, 44, 22, Hex(0x000000, 0.35f));
-    Text(vx + vw - hw - 2, vy + vh - 51, 17, Hex(0xFFFFFF, 0.85f), hint);
+    RectGrad(vx, vy, vw, vh * 0.55f, Hex(0x2E4A63), Hex(0x7FA3BC));
+    RectGrad(vx, vy + vh * 0.55f, vw, vh * 0.45f, Hex(0x5A6670), Hex(0x2E2E2E));
     AddHit(vx, vy, vw, vh, HIT_VIEWPORT);
+
+    for (int i = -8; i <= 8; i++) {
+        float fade = 1.0f - std::abs(i) / 11.0f;
+        Color cx = i == 0 ? Hex(0xC0392B) : Hex(0x8A8A8A, 0.55f * fade);
+        Color cz = i == 0 ? Hex(0x27AE60) : Hex(0x8A8A8A, 0.55f * fade);
+        Line3D({i * 100.0f, 0, -800}, {i * 100.0f, 0, 800}, vx, vy, vw, vh, cx);
+        Line3D({-800, 0, i * 100.0f}, {800, 0, i * 100.0f}, vx, vy, vw, vh, cz);
+    }
+
+    // cubo solido com faces sombreadas (pintor: longe -> perto)
+    float s = 110;
+    Vec3 c[8] = {{-s,0,-s},{s,0,-s},{s,0,s},{-s,0,s},
+                 {-s,2*s,-s},{s,2*s,-s},{s,2*s,s},{-s,2*s,s}};
+    struct Face { int idx[4]; Vec3 normal; };
+    Face faces[6] = {{{4,5,6,7},{0,1,0}}, {{0,1,5,4},{0,0,-1}},
+                     {{1,2,6,5},{1,0,0}}, {{2,3,7,6},{0,0,1}},
+                     {{3,0,4,7},{-1,0,0}}, {{3,2,1,0},{0,-1,0}}};
+    bool sel = (g_selectedActor == 5);
+    struct DrawFace { float depth; float px[4], py[4]; Color color; };
+    std::vector<DrawFace> drawFaces;
+    Vec3 light = {-0.45f, 0.85f, 0.35f};
+    float ll = std::sqrt(light.x*light.x + light.y*light.y + light.z*light.z);
+    light = {light.x/ll, light.y/ll, light.z/ll};
+    Vec3 cam = CameraPos();
+    for (auto& face : faces) {
+        // descarta face traseira: normal apontando para longe da camera
+        Vec3 center{0, 0, 0};
+        for (int i = 0; i < 4; i++) {
+            center.x += c[face.idx[i]].x / 4;
+            center.y += c[face.idx[i]].y / 4;
+            center.z += c[face.idx[i]].z / 4;
+        }
+        float facing = face.normal.x * (cam.x - center.x) +
+                       face.normal.y * (cam.y - center.y) +
+                       face.normal.z * (cam.z - center.z);
+        if (facing <= 0) continue;
+        DrawFace df;
+        df.depth = 0;
+        bool ok = true;
+        for (int i = 0; i < 4; i++) {
+            float d;
+            if (!Project(c[face.idx[i]], vx, vy, vw, vh, df.px[i], df.py[i], d))
+                ok = false;
+            df.depth += d;
+        }
+        if (!ok) continue;
+        float diff = std::max(0.0f, face.normal.x * light.x +
+                                     face.normal.y * light.y +
+                                     face.normal.z * light.z);
+        float shade = 0.38f + 0.62f * diff;
+        Color base = sel ? kOrange : Hex(0xB9C4CE);
+        df.color = {base.r * shade, base.g * shade, base.b * shade, 1};
+        drawFaces.push_back(df);
+    }
+    std::sort(drawFaces.begin(), drawFaces.end(),
+              [](const DrawFace& a, const DrawFace& b) { return a.depth > b.depth; });
+    for (auto& df : drawFaces)
+        Quad(df.px[0], df.py[0], df.px[1], df.py[1], df.px[2], df.py[2],
+             df.px[3], df.py[3], df.color);
+    if (sel) {
+        for (auto& df : drawFaces)
+            for (int i = 0; i < 4; i++)
+                Line(df.px[i], df.py[i], df.px[(i + 1) % 4], df.py[(i + 1) % 4],
+                     Hex(0xFFB84D), 2.5f);
+    }
+
+    // gizmo de eixos
+    float gx = vx + vw - 58, gy = vy + 58;
+    Circle(gx, gy, 42, Hex(0x101418, 0.82f));
+    Line(gx, gy, gx + 28, gy + 8, Hex(0xE74C3C), 3);
+    Text(gx + 30, gy + 2, "X", 16, Hex(0xE74C3C));
+    Line(gx, gy, gx, gy - 30, Hex(0x27AE60), 3);
+    Text(gx - 5, gy - 50, "Y", 16, Hex(0x27AE60));
+    Line(gx, gy, gx - 24, gy + 16, Hex(0x3498DB), 3);
+    Text(gx - 40, gy + 14, "Z", 16, Hex(0x3498DB));
+    Text(vx + 18, vy + 14, "Perspective", 19, kText);
 }
 
 static void DrawEditor() {
-    Rect(0, 0, gW, kH, kBg);
-    float barH = 76;
-    // Barra superior unica: Voltar, projeto, Save, Play.
-    Button(20, 12, 132, 52, "Voltar", kPanel, HIT_BACK, 21);
-    Text(176, 14, 26, kText, kProjectName);
-    Text(176, 46, 18, kDim, kTemplates[gTemplate].name);
-    Button(gW - 340, 12, 140, 52, "Save", kPanel, HIT_SAVE, 21);
-    float playX = gW - 184;
-    Shadow(playX, 12, 164, 52, 14);
-    RoundedRect(playX, 12, 164, 52, 14, kGreen);
-    PushTri(gColorVerts, playX + 38, 26, playX + 38, 50, playX + 58, 38, kWhite);
-    Text(playX + 70, 25, 23, kWhite, "Play");
-    AddHit(playX, 12, 164, 52, HIT_PLAY);
+    float W = g_viewW;
+    Rect(0, 0, W, 720, kBg);
 
-    float rightW = 320, rightX = gW - rightW;
-    DrawViewport(0, barH, rightX, kH - barH);
+    // barra superior unica
+    Rect(0, 0, W, 70, Hex(0x101010));
+    Button(16, 11, 118, 48, "Voltar", kPanel2, HIT_BACK);
+    Text(152, 12, kProjectName, 25, kText);
+    Text(152, 42, kTemplates[g_template], 17, kDim);
+    float logoH = 56;
+    DrawLogoOficial(W - 356 - LogoWidth(logoH), 7, logoH, kText);
+    Button(W - 332, 11, 118, 48, "Save", kPanel2, HIT_SAVE);
+    float playX = W - 198;
+    Shadow(playX, 11, 182, 48, 12);
+    RoundedRect(playX, 11, 182, 48, 12, kGreen);
+    Tri(playX + 52, 23, playX + 52, 47, playX + 74, 35, kText);
+    Text(playX + 86, 22, "Play", 23, kText);
+    AddHit(playX, 11, 182, 48, HIT_PLAY);
 
-    // Botao Content sobre o viewport + status honesto.
-    Button(20, kH - 76, 168, 56, "Content", Hex(0x222222, 0.92f), HIT_CONTENT, 21);
-    if (!gStatus.empty()) {
-        float sw = TextWidth(gStatus.c_str(), 18) + 40;
-        float sx = 204;
-        if (sx + sw > rightX - 16) sw = rightX - 16 - sx;
-        RoundedRect(sx, kH - 72, sw, 48, 24, Hex(0x000000, 0.45f));
-        Text(sx + 20, kH - 57, 18, Hex(0xE8C86A), gStatus.c_str());
+    float panelW = 320;
+    float viewW = W - panelW, viewY = 70, viewH = 720 - viewY;
+    DrawViewport(0, viewY, viewW, viewH);
+
+    // Content + status + dica sobre o viewport
+    Button(18, 720 - 70, 168, 52, "Content", Hex(0x1C1C1C, 0.92f), HIT_CONTENT);
+    if (!g_status.empty()) {
+        float sw = TextWidth(g_status, 17) + 36;
+        RoundedRect(202, 720 - 64, sw, 40, 20, Hex(0x101010, 0.85f));
+        Text(220, 720 - 53, g_status, 17, Hex(0xF1C40F));
     }
+    const char* hint = "Arraste para orbitar";
+    float hw = TextWidth(hint, 17) + 36;
+    RoundedRect(viewW - hw - 18, 720 - 64, hw, 40, 20, Hex(0x101010, 0.75f));
+    Text(viewW - hw, 720 - 53, hint, 17, kDim);
 
-    // Painel direito unico: Outliner + Details compacto.
-    Rect(rightX, barH, rightW, kH - barH, kPanel);
-    Line(rightX, barH, rightX, kH, 1, kBorder);
-    Text(rightX + 22, barH + 20, 23, kText, "Outliner");
-    for (int i = 0; i < kActorCount; i++) {
-        float y = barH + 62 + i * 52;
-        bool on = (i == gSelectedActor);
-        if (on) RoundedRect(rightX + 12, y, rightW - 24, 48, 12, kBlue);
-        Text(rightX + 22 + (i == 0 ? 0 : 22), y + 13, 21,
-             on ? kWhite : kText, kActors[i].name);
-        AddHit(rightX, y, rightW, 52, HIT_OUTLINER, i);
+    // painel direito: Outliner + Details
+    float px = W - panelW;
+    Rect(px, viewY, panelW, viewH, kPanel);
+    Text(px + 20, viewY + 18, "Outliner", 23, kText);
+    for (int i = 0; i < 6; i++) {
+        float y = viewY + 58 + i * 52;
+        if (i == g_selectedActor) RoundedRect(px + 10, y, panelW - 20, 46, 10, kBlue);
+        Text(px + 24 + (i > 0 ? 20 : 0), y + 11, kActors[i], 20, kText);
+        AddHit(px, y, panelW, 46, HIT_ACTOR, i);
     }
-    float detY = barH + 62 + kActorCount * 52 + 26;
-    Line(rightX + 22, detY, gW - 22, detY, 1, kBorder);
-    Text(rightX + 22, detY + 18, 23, kText, "Details");
-    const ActorInfo& a = kActors[gSelectedActor];
-    Text(rightX + 22, detY + 56, 22, kWhite, a.name);
-    Text(rightX + 22, detY + 88, 18, kDim, a.cls);
-    Text(rightX + 22, detY + 126, 18, kDim, "Location");
-    Text(rightX + 140, detY + 126, 18, kText, a.loc);
-    Text(rightX + 22, detY + 156, 18, kDim, "Rotation");
-    Text(rightX + 140, detY + 156, 18, kText, "0, 0, 0");
-    Text(rightX + 22, detY + 186, 18, kDim, "Scale");
-    Text(rightX + 140, detY + 186, 18, kText, "1, 1, 1");
-}
-
-// ------------------------------------------------------------------- toque
-static bool gTouchDown = false, gOrbiting = false;
-static float gLastTouchX = 0, gLastTouchY = 0;
-
-static void OnHit(int id, int param) {
-    switch (id) {
-        case HIT_CARD: gTemplate = param; break;
-        case HIT_BLUEPRINT: gBlueprint = true; break;
-        case HIT_CPP: gBlueprint = false; break;
-        case HIT_CREATE:
-            gScreen = Screen::Loading;
-            gLoadingStart = NowSeconds();
-            break;
-        case HIT_SAVE: gStatus = "Save ainda nao grava (runtime nao ligado)"; break;
-        case HIT_PLAY: gStatus = "Play ainda nao roda (runtime nao ligado)"; break;
-        case HIT_CONTENT: gStatus = "Content ainda nao le o disco"; break;
-        case HIT_BACK: gScreen = Screen::ProjectBrowser; break;
-        case HIT_OUTLINER: gSelectedActor = param; break;
-        default: break;
+    float dy = viewY + 58 + 6 * 52 + 18;
+    Rect(px + 20, dy, panelW - 40, 1.5f, kBorder);
+    Text(px + 20, dy + 16, "Details", 23, kText);
+    Text(px + 20, dy + 52, kActors[g_selectedActor], 21, kText);
+    Text(px + 150, dy + 56, kActorClass[g_selectedActor], 16, kDim);
+    const char* rows[3][2] = {{"Location", "0, 0, 50"},
+                              {"Rotation", "0, 0, 0"},
+                              {"Scale", "1, 1, 1"}};
+    for (int i = 0; i < 3; i++) {
+        Text(px + 20, dy + 92 + i * 34, rows[i][0], 18, kDim);
+        Text(px + 150, dy + 92 + i * 34, rows[i][1], 18, kText);
     }
 }
 
-static void HandleTouch(int action, float px, float py) {
-    float x = px * gW / (float)gSurfaceW;
-    float y = py * kH / (float)gSurfaceH;
-    if (action == 0) {  // down
-        gTouchDown = true;
-        gOrbiting = false;
-        gLastTouchX = x; gLastTouchY = y;
-        for (int i = (int)gHits.size() - 1; i >= 0; i--) {
-            const Hit& h = gHits[i];
-            if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) {
-                if (h.id == HIT_VIEWPORT) gOrbiting = true;
-                else OnHit(h.id, h.param);
-                break;
-            }
-        }
-    } else if (action == 2) {  // move
-        if (gTouchDown && gOrbiting) {
-            gYaw += (x - gLastTouchX) * 0.008f;
-            gPitch += (y - gLastTouchY) * 0.006f;
-            gPitch = std::max(0.12f, std::min(1.35f, gPitch));
-        }
-        gLastTouchX = x; gLastTouchY = y;
-    } else {  // up / cancel
-        gTouchDown = false;
-        gOrbiting = false;
+// ================================================================ GL
+static GLuint CompileShader(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    return sh;
+}
+static void InitGL() {
+    const char* vs =
+        "attribute vec2 aPos; attribute vec4 aColor; attribute vec3 aUvTex;\n"
+        "uniform vec2 uViewport;\n"
+        "varying vec4 vColor; varying vec3 vUvTex;\n"
+        "void main(){ vec2 ndc = vec2(aPos.x/uViewport.x*2.0-1.0,"
+        " 1.0-aPos.y/uViewport.y*2.0);\n"
+        "gl_Position = vec4(ndc,0.0,1.0); vColor=aColor; vUvTex=aUvTex; }\n";
+    const char* fs =
+        "precision mediump float;\n"
+        "varying vec4 vColor; varying vec3 vUvTex;\n"
+        "uniform sampler2D uSampler;\n"
+        "void main(){ float a = vColor.a;\n"
+        "if(vUvTex.z > 0.5) a *= texture2D(uSampler, vUvTex.xy).a;\n"
+        "gl_FragColor = vec4(vColor.rgb, a); }\n";
+    g_program = glCreateProgram();
+    glAttachShader(g_program, CompileShader(GL_VERTEX_SHADER, vs));
+    glAttachShader(g_program, CompileShader(GL_FRAGMENT_SHADER, fs));
+    glLinkProgram(g_program);
+    g_locPos = glGetAttribLocation(g_program, "aPos");
+    g_locColor = glGetAttribLocation(g_program, "aColor");
+    g_locUv = glGetAttribLocation(g_program, "aUvTex");
+    g_locViewport = glGetUniformLocation(g_program, "uViewport");
+    g_locSampler = glGetUniformLocation(g_program, "uSampler");
+
+    // atlas da fonte bitmap embutida (16 colunas)
+    const int cols = 16, rows = 12;
+    std::vector<unsigned char> atlas(cols * kFontCellW * rows * kFontCellH, 0);
+    const unsigned char* font = FontData();
+    for (int i = 0; i < kFontGlyphCount; i++) {
+        int gx = (i % cols) * kFontCellW, gy = (i / cols) * kFontCellH;
+        for (int y = 0; y < kFontCellH; y++)
+            memcpy(&atlas[(gy + y) * cols * kFontCellW + gx],
+                   &font[(i * kFontCellH + y) * kFontCellW], kFontCellW);
     }
+    glGenTextures(1, &g_fontTex);
+    glBindTexture(GL_TEXTURE_2D, g_fontTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, cols * kFontCellW, rows * kFontCellH,
+                 0, GL_ALPHA, GL_UNSIGNED_BYTE, atlas.data());
+
+    g_logo = ParseLogoOficial();
+    LOGI("UI C++ 0.4.0 pronta; logo oficial com %zu subpaths", g_logo.size());
 }
 
-// --------------------------------------------------------------------- JNI
+static void DrawFrame() {
+    glViewport(0, 0, g_width, g_height);
+    glClearColor(0.05f, 0.05f, 0.05f, 1.0f);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    g_batch.clear();
+    g_hits.clear();
+    if (g_screen == Screen::ProjectBrowser) DrawProjectBrowser();
+    else if (g_screen == Screen::Loading) DrawLoading();
+    else DrawEditor();
+    FlushBatch();
+}
+
+// ================================================================ JNI
 extern "C" {
-
 JNIEXPORT void JNICALL
 Java_com_kivorny_unrealenginemobile_MainActivity_nativeInit(JNIEnv*, jobject) {
     InitGL();
 }
-
 JNIEXPORT void JNICALL
-Java_com_kivorny_unrealenginemobile_MainActivity_nativeResize(
-        JNIEnv*, jobject, jint w, jint h) {
-    gSurfaceW = w > 0 ? w : 1280;
-    gSurfaceH = h > 0 ? h : 720;
-    gW = kH * (float)gSurfaceW / (float)gSurfaceH;
-    glViewport(0, 0, gSurfaceW, gSurfaceH);
+Java_com_kivorny_unrealenginemobile_MainActivity_nativeResize(JNIEnv*, jobject,
+                                                              jint w, jint h) {
+    g_width = w;
+    g_height = h;
+    g_scale = h / 720.0f;
+    g_viewW = w / g_scale;
 }
-
 JNIEXPORT void JNICALL
 Java_com_kivorny_unrealenginemobile_MainActivity_nativeDraw(JNIEnv*, jobject) {
-    glClearColor(kBg.r, kBg.g, kBg.b, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(gProgram);
-    glUniform2f(gUniSize, gW, kH);
-    glUniform1i(gUniTex, 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, gFontTex);
-    glEnableVertexAttribArray(gAttrPos);
-    glEnableVertexAttribArray(gAttrUv);
-    glEnableVertexAttribArray(gAttrColor);
-
-    gColorVerts.clear();
-    gTextVerts.clear();
-    gHits.clear();
-    switch (gScreen) {
-        case Screen::ProjectBrowser: DrawProjectBrowser(); break;
-        case Screen::Loading: DrawLoading(); break;
-        case Screen::Editor: DrawEditor(); break;
-    }
-    FlushBatch(gColorVerts, false);
-    FlushBatch(gTextVerts, true);
-
-    glDisableVertexAttribArray(gAttrPos);
-    glDisableVertexAttribArray(gAttrUv);
-    glDisableVertexAttribArray(gAttrColor);
+    DrawFrame();
 }
-
 JNIEXPORT void JNICALL
-Java_com_kivorny_unrealenginemobile_MainActivity_nativeTouch(
-        JNIEnv*, jobject, jint action, jfloat x, jfloat y) {
-    HandleTouch(action, x, y);
+Java_com_kivorny_unrealenginemobile_MainActivity_nativeTouch(JNIEnv*, jobject,
+                                                             jint action,
+                                                             jfloat px, jfloat py) {
+    float x = px / g_scale, y = py / g_scale;
+    if (action == 0) {  // down
+        g_lastTouchX = x;
+        g_lastTouchY = y;
+        g_draggingViewport = false;
+        for (int i = (int)g_hits.size() - 1; i >= 0; i--) {
+            const Hit& hit = g_hits[i];
+            if (x >= hit.x && x <= hit.x + hit.w && y >= hit.y &&
+                y <= hit.y + hit.h) {
+                if (hit.id == HIT_VIEWPORT) g_draggingViewport = true;
+                else OnTap(hit.id, hit.arg);
+                break;
+            }
+        }
+    } else if (action == 2 && g_draggingViewport) {  // move: orbitar
+        g_camYaw -= (x - g_lastTouchX) * 0.008f;
+        g_camPitch += (y - g_lastTouchY) * 0.006f;
+        g_camPitch = std::min(1.35f, std::max(0.08f, g_camPitch));
+        g_lastTouchX = x;
+        g_lastTouchY = y;
+    } else if (action == 1 || action == 3) {  // up / cancel
+        g_draggingViewport = false;
+    }
 }
-
 JNIEXPORT jboolean JNICALL
 Java_com_kivorny_unrealenginemobile_MainActivity_nativeBack(JNIEnv*, jobject) {
-    if (gScreen != Screen::ProjectBrowser) {
-        gScreen = Screen::ProjectBrowser;
+    if (g_screen == Screen::Editor) {
+        g_screen = Screen::ProjectBrowser;
         return JNI_TRUE;
     }
     return JNI_FALSE;
 }
-
 JNIEXPORT jstring JNICALL
-Java_com_kivorny_unrealenginemobile_MainActivity_nativeVersion(
-        JNIEnv* env, jobject) {
-    return env->NewStringUTF("0.3.0 (UI C++ simples adaptada do editor desktop)");
+Java_com_kivorny_unrealenginemobile_MainActivity_nativeVersion(JNIEnv* env, jobject) {
+    return env->NewStringUTF("0.4.0 (main refeito, logo oficial exata)");
 }
-
 }  // extern "C"
