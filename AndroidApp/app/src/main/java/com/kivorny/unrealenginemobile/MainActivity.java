@@ -1,36 +1,38 @@
 package com.kivorny.unrealenginemobile;
 
 import android.app.Activity;
-import android.graphics.Color;
+import android.opengl.GLSurfaceView;
 import android.os.Bundle;
-import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.TextView;
-import android.widget.Toast;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
 
 /**
- * Tela inicial do Unreal Engine Mobile.
+ * Casca fina do Unreal Engine Mobile.
  *
- * Esta e a base Gradle/Android do app: tela landscape em tela cheia e a
- * biblioteca nativa (C++) carregada via JNI. A integracao dos modulos do
- * motor (Engine/Source) entra sobre esta base nas proximas etapas.
+ * Igual a Sharp Engine, a interface inteira e desenhada em C++
+ * (app/src/main/cpp/main.cpp), adaptando para mobile a interface que ja
+ * existe no editor desktop da Epic: Project Browser, tela de loading e
+ * editor (menu, toolbar, viewport, Outliner, Details, Content Drawer).
+ * Este Java so cria a superficie OpenGL ES 2.0 em tela cheia landscape e
+ * repassa toque e botao voltar para o nativo.
  */
 public class MainActivity extends Activity {
 
-    private static boolean nativeLoaded = false;
-
     static {
-        try {
-            System.loadLibrary("UnrealEngineMobile");
-            nativeLoaded = true;
-        } catch (UnsatisfiedLinkError e) {
-            nativeLoaded = false;
-        }
+        System.loadLibrary("UnrealEngineMobile");
     }
 
+    private native void nativeInit();
+    private native void nativeResize(int width, int height);
+    private native void nativeDraw();
+    private native void nativeTouch(int action, float x, float y);
+    private native boolean nativeBack();
     private native String nativeVersion();
+
+    private GLSurfaceView glView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,62 +43,69 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(Color.parseColor("#05070A"));
-        int pad = dp(32);
-        root.setPadding(pad, pad, pad, pad);
+        glView = new GLSurfaceView(this);
+        glView.setEGLContextClientVersion(2);
+        glView.setRenderer(new GLSurfaceView.Renderer() {
+            @Override
+            public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+                nativeInit();
+            }
 
-        TextView title = new TextView(this);
-        title.setText("UNREAL ENGINE");
-        title.setTextColor(Color.parseColor("#EBF0F8"));
-        title.setTextSize(34);
-        title.setGravity(Gravity.CENTER);
-        root.addView(title);
+            @Override
+            public void onSurfaceChanged(GL10 gl, int width, int height) {
+                nativeResize(width, height);
+            }
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("MOBILE");
-        subtitle.setTextColor(Color.parseColor("#2563EB"));
-        subtitle.setTextSize(34);
-        subtitle.setGravity(Gravity.CENTER);
-        root.addView(subtitle);
+            @Override
+            public void onDrawFrame(GL10 gl) {
+                nativeDraw();
+            }
+        });
+        glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+        glView.setOnTouchListener((view, event) -> {
+            int action;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    action = 0;
+                    break;
+                case MotionEvent.ACTION_UP:
+                    action = 1;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    action = 2;
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                default:
+                    action = 3;
+                    break;
+            }
+            nativeTouch(action, event.getX(), event.getY());
+            return true;
+        });
 
-        TextView status = new TextView(this);
-        status.setText(nativeLoaded
-                ? "Base Android pronta - nativo: " + nativeVersion()
-                : "Base Android pronta - biblioteca nativa nao carregada");
-        status.setTextColor(Color.parseColor("#808CA2"));
-        status.setTextSize(15);
-        status.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        statusParams.topMargin = dp(16);
-        statusParams.bottomMargin = dp(28);
-        root.addView(status, statusParams);
-
-        root.addView(makeButton("Novo Projeto", v ->
-                Toast.makeText(this, "Editor em integracao", Toast.LENGTH_SHORT).show()));
-        root.addView(makeButton("Abrir Projeto", v ->
-                Toast.makeText(this, "Editor em integracao", Toast.LENGTH_SHORT).show()));
-
-        setContentView(root);
+        setContentView(glView);
     }
 
-    private Button makeButton(String text, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setTextColor(Color.parseColor("#EBF0F8"));
-        button.setBackgroundColor(Color.parseColor("#11161F"));
-        button.setOnClickListener(listener);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(280), dp(56));
-        params.topMargin = dp(10);
-        button.setLayoutParams(params);
-        return button;
+    @Override
+    protected void onResume() {
+        super.onResume();
+        glView.onResume();
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
     }
 
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+    @Override
+    protected void onPause() {
+        glView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!nativeBack()) {
+            super.onBackPressed();
+        }
     }
 }
