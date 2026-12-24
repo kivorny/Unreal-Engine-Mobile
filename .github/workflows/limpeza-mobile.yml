@@ -1,0 +1,64 @@
+name: Limpeza Unreal Engine Mobile
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  limpeza:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remover arquivos nao usados no mobile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch release --filter=blob:none --no-checkout \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
+          cd repo
+          git config user.name "Muse"
+          git config user.email "muse@kivorny.dev"
+          git ls-tree -r --name-only HEAD > /tmp/files.txt
+          python3 - <<'PY'
+          files=[l.strip() for l in open('/tmp/files.txt') if l.strip()]
+          keep_templates={'TP_Blank','TP_BlankBP','TP_ThirdPerson','TP_ThirdPersonBP','TP_FirstPerson','TP_FirstPersonBP','TP_TopDown','TP_TopDownBP','TemplateResources'}
+          delete_plugin_cats={'Experimental','VirtualProduction','MetaHuman','Enterprise','Developer','Tests','ChaosVD','AudioInsights','GaussianSplat','Fab','Bridge','Portal','Web','GameInputWindows','XGEController','FastBuildController','UbaController','ModularTestFramework','ModularTestResolver','NetcodeUnitTest','Performance','WorldMetrics','IoStoreInsights','WorldStreamingInsights','MassInsights','RenderGraphInsights','RenderTraceInsights','ChaosInsights','TraceUtilities','AudioModulationInsights','AudioInsightsRuntime'}
+          keep_programs={'UnrealBuildTool','UnrealBuildTool.Tests','AutomationTool','Shared','UnrealPak','ShaderCompileWorker','UnrealLightmass','UnrealAndroidFileTool','UnrealConsole','DerivedDataTool','GitDependencies','IncludeTool','BlankProgram','UnrealPackageTool','InterchangeWorker','TextureBuildWorker','DerivedDataBuildWorker','ShaderBuildWorker','AutomationTool.Tests'}
+          delete_thirdparty={'WebRTC','CEF3','Perforce','Steamworks','GPUReshape','Catch2','Alembic','OpenVDB','OpenSubdiv'}
+          delete_build={'IOS','Mac','TVOS','Windows','Linux','Horde','Rsync'}
+          delete_binaries_thirdparty={'Python3','svn','CEF3','GPUReshape','IWYU','MaterialX','Windows','Phonon','Ionic'}
+          def delete(f):
+              p=f.split('/')
+              if f in {'CLAUDE.md','AGENTS.md','CONTRIBUTING.md','PULL_REQUEST_TEMPLATE.md','SECURITY.md','Setup.bat','Setup.command','GenerateProjectFiles.bat','GenerateProjectFiles.command'}:
+                  return True
+              if p[0]=='Samples': return True
+              if p[0]=='Templates' and len(p)>1 and p[1] not in keep_templates and p[1]!='TemplateCategories.ini': return True
+              if f.startswith('Engine/Documentation/'): return True
+              if f.startswith('Engine/Extras/') and not f.startswith('Engine/Extras/Android/'): return True
+              if f.startswith('Engine/Platforms/') and not f.startswith('Engine/Platforms/Android/'): return True
+              if f.startswith('Engine/Build/') and len(p)>2 and p[2] in delete_build: return True
+              if f.startswith('Engine/Binaries/Win64/') or f.startswith('Engine/Binaries/Linux/'): return True
+              if f.startswith('Engine/Binaries/ThirdParty/') and len(p)>3 and p[3] in delete_binaries_thirdparty: return True
+              if f.startswith('Engine/Plugins/') and len(p)>2 and p[2] in delete_plugin_cats: return True
+              if f.startswith('Engine/Source/Programs/') and len(p)>3 and p[3] not in keep_programs: return True
+              if f.startswith('Engine/Source/ThirdParty/') and len(p)>3 and p[3] in delete_thirdparty: return True
+              if f=='Engine/Source/UnrealServer.Target.cs': return True
+              return False
+          dels=[f for f in files if delete(f)]
+          print('total',len(files),'apagar',len(dels),'restam',len(files)-len(dels))
+          open('/tmp/delete.txt','w').write('\n'.join(dels)+'\n')
+          PY
+          if [ ! -s /tmp/delete.txt ]; then
+            echo "Nada para apagar."
+            exit 0
+          fi
+          git read-tree HEAD
+          git update-index --force-remove --stdin < /tmp/delete.txt
+          TREE=$(GIT_NO_LAZY_FETCH=1 git write-tree --missing-ok)
+          COMMIT=$(git commit-tree "$TREE" -p HEAD \
+            -m "Limpeza Unreal Engine Mobile: remove arquivos nao usados no mobile" \
+            -m "Remove Samples, Documentation, Extras e Platforms nao-Android, templates de industria/VR, plugins Experimental/VirtualProduction/MetaHuman/Enterprise/Developer, programas nao essenciais e ThirdParty nao usado, deixando o codigo fonte mais leve para a etapa Android/Gradle.")
+          git push origin "$COMMIT:refs/heads/release"
+          echo "Commit de limpeza enviado: $COMMIT"
